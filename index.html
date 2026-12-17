@@ -69,8 +69,8 @@ ul.plist,ol.plist{list-style:none;padding:0;margin:10px 0;text-align:start}
 <section id="menu" class="panel">
   <h1>夜市套圈圈</h1>
   <p class="sub">NIGHT MARKET RING TOSS 3D</p>
-  <p>Hold the ring and toss it forward over the dolls! Everyone throws at the same time. Most points in 60 seconds wins.</p>
-  <div class="legend"><span>🐤🐷 1 pt</span><span>🐰🐱 2 pts</span><span>🐻🐼 5 pts</span><span>👑 Golden Bear 10 pts</span></div>
+  <p>Hold the ring and toss it forward over the dolls! A ring caught on a doll's head or ears counts too. Ring the walking boss for big points! Most points in 60 seconds wins.</p>
+  <div class="legend"><span>🐤🐷 1 pt</span><span>🐰🐱 2 pts</span><span>🐻🐼 5 pts</span><span>👑 Golden Bear 10 pts</span><span>🧔 老板 Boss 20 pts</span></div>
   <p id="menuHint" class="help"></p>
   <input id="name" maxlength="14" placeholder="Your name" autocomplete="off">
   <button id="hostBtn" class="primary">Host a new game</button>
@@ -143,7 +143,7 @@ import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.m
 window.__rtReady = true;
 
 // ================= constants =================
-const W = 800, ZN = -60, ZF = 900, RR = 36, TUBE = 4.5;
+const W = 800, ZN = -60, ZF = 900, RR = 38, TUBE = 4.5;
 const ROUND = 60, MAXP = 12, COOLDOWN = 0.8;
 const CAM_H = 230, CAM_BACK = 170, LOOK_Z = 450, HAND_H = 150;
 const PREFIX = 'ringtoss3d-tgt-v1-';
@@ -164,6 +164,13 @@ const ROW_ODDS = [
 ];
 const SLOTS = [];
 ROWS.forEach(([z, n], row) => { for (let i = 0; i < n; i++) SLOTS.push({ x: 50 + (i + 0.5) * (W - 100) / n, z, row }); });
+// doll heights (x radius): top of the doll, and where a hooked ring hangs (head / ears)
+const TOPF = [3.35, 3.2, 4.3, 3.3, 3.35, 3.35, 3.65];
+const HANGF = [2.3, 2.3, 3.2, 2.6, 2.7, 2.7, 2.8];
+const ringerLim = ty => RR - TUBE - 0.8 * TYPES[ty].r;   // ring drops all the way to the floor
+const hangLim = ty => RR - 0.35 * TYPES[ty].r;          // ring catches on head / ears (still counts)
+const touchLim = ty => RR + TUBE + 0.85 * TYPES[ty].r;  // ring hits the doll and bounces off
+const BOSS = { z: 900, pts: 20, hit: 24, touch: 76, ringY: 154, top: 212 };
 
 const $ = id => document.getElementById(id);
 const canvas = $('game');
@@ -180,7 +187,7 @@ function gauss() { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v 
 
 // ================= shared state =================
 let role = null, dead = false, peer = null, myId = null, roomCode = '';
-const state = { phase: 'lobby', time: ROUND, players: [], slots: SLOTS.map(s => pickType(s.row)) };
+const state = { phase: 'lobby', time: ROUND, players: [], slots: SLOTS.map(s => pickType(s.row)), bossX: W / 2 };
 const rings = new Map();
 const popups = [];
 const wonAnim = {};
@@ -319,16 +326,73 @@ function addPlayer(id, name, conn) {
   if (id !== 'host') toast(name + ' joined');
 }
 function removePlayer(id) { const p = players.get(id); if (p) { players.delete(id); assignSpots(); toast(p.name + ' left'); } }
-function fillSlots() { slotState = SLOTS.map(s => ({ type: pickType(s.row), won: false, removeAt: 0, respawnAt: 0 })); }
+function fillSlots() { slotState = SLOTS.map(s => ({ type: pickType(s.row), won: false, removeAt: 0, respawnAt: 0, claim: 0, claimLand: 0 })); }
 function startRound() {
   if (role !== 'host') return;
-  fillSlots();
+  fillSlots(); groundRings = [];
   for (const p of players.values()) p.score = 0;
   timeLeft = ROUND; phase = 'playing';
 }
 function sendAll(msg) {
   onEvent(msg);
   for (const p of players.values()) if (p.conn && p.conn.open) { try { p.conn.send(msg); } catch (_) {} }
+}
+// ---- the boss walks on a pre-planned path, so every throw can be judged the moment it is thrown
+let bossPlan = [], groundRings = [];
+function bossExtend(now) {
+  if (!bossPlan.length) bossPlan.push({ t0: now, t1: now + 1.5, x0: W / 2, x1: W / 2 });
+  let last = bossPlan[bossPlan.length - 1];
+  while (last.t1 < now + 4) {
+    let nx = 110 + Math.random() * (W - 220);
+    if (Math.abs(nx - last.x1) < 80) nx = last.x1 + (nx < last.x1 ? -1 : 1) * 140;
+    nx = clamp(nx, 110, W - 110);
+    const walk = { t0: last.t1, t1: last.t1 + Math.max(0.4, Math.abs(nx - last.x1) / 110), x0: last.x1, x1: nx };
+    const pause = { t0: walk.t1, t1: walk.t1 + 0.5 + Math.random() * 1.5, x0: nx, x1: nx };
+    bossPlan.push(walk, pause); last = pause;
+  }
+  while (bossPlan.length > 2 && bossPlan[0].t1 < now - 2) bossPlan.shift();
+}
+function bossAt(t) {
+  for (const s of bossPlan) if (t <= s.t1) { const k = clamp((t - s.t0) / (s.t1 - s.t0), 0, 1), e = k * k * (3 - 2 * k); return s.x0 + (s.x1 - s.x0) * e; }
+  return bossPlan.length ? bossPlan[bossPlan.length - 1].x1 : W / 2;
+}
+function dollPresent(s, t) {
+  if (s.type < 0) return false;
+  if (s.won) return s.removeAt > t;
+  if (s.claim) return s.claimLand + 1.2 > t;
+  return true;
+}
+function pushOut(x, z, landT, bx) {
+  const obs = [];
+  SLOTS.forEach((sl, i) => { const s = slotState[i]; if (dollPresent(s, landT)) obs.push([sl.x, sl.z, touchLim(s.type) + 3]); });
+  obs.push([bx, BOSS.z, BOSS.touch + 6]);
+  for (let it = 0; it < 6; it++) {
+    let moved = false;
+    for (const [ox, oz, lim] of obs) {
+      const d = Math.hypot(x - ox, z - oz);
+      if (d < lim) { const a = d > 0.5 ? Math.atan2(z - oz, x - ox) : Math.random() * 6.283; x = ox + Math.cos(a) * lim; z = oz + Math.sin(a) * lim; moved = true; }
+    }
+    if (!moved) break;
+  }
+  return [Math.round(x), Math.round(z)];
+}
+function planOutcome(id, tx, tz, landT) {
+  const bx = bossAt(landT), db = Math.hypot(tx - bx, tz - BOSS.z);
+  if (db <= BOSS.hit) return { k: 3, h: -1, ty: BOSS.top + TUBE + 4, rx: tx, rz: tz, bx };
+  let best = -1, bd = 1e9, topY = 0;
+  SLOTS.forEach((sl, i) => {
+    const s = slotState[i]; if (!dollPresent(s, landT)) return;
+    const d = Math.hypot(tx - sl.x, tz - sl.z);
+    if (!s.won && !s.claim && d <= hangLim(s.type) && d < bd) { bd = d; best = i; }
+    if (d < touchLim(s.type)) topY = Math.max(topY, TOPF[s.type] * TYPES[s.type].r + TUBE + 2);
+  });
+  if (best >= 0) {
+    const s = slotState[best]; s.claim = id; s.claimLand = landT;
+    return { k: bd <= ringerLim(s.type) ? 1 : 2, h: best, ty: topY, rx: SLOTS[best].x, rz: SLOTS[best].z, bx };
+  }
+  if (db < BOSS.touch) topY = Math.max(topY, BOSS.top + TUBE + 4);
+  if (topY > 0) { const [rx, rz] = pushOut(tx, tz, landT, bx); return { k: 0, h: -1, ty: topY, rx, rz, bx }; }
+  return { k: 0, h: -1, ty: TUBE, rx: tx, rz: tz, bx };
 }
 function hostThrow(pid, ax, az) {
   const p = players.get(pid);
@@ -341,50 +405,44 @@ function hostThrow(pid, ax, az) {
   const sig = 2 + dist * 0.007;
   const tx = Math.round(ax + gauss() * sig), tz = Math.round(az + gauss() * sig);
   const dur = +(0.55 + dist / 1400).toFixed(3);
-  const id = ++ringSeq;
-  flying.push({ id, o: pid, tx, tz, land: now + dur });
-  sendAll({ t: 'th', id, o: pid, c: p.color, sx, sz, tx, tz, d: dur });
+  const id = ++ringSeq, land = now + dur;
+  const o = planOutcome(id, tx, tz, land);
+  flying.push({ id, o: pid, land, k: o.k, h: o.h, rx: o.rx, rz: o.rz });
+  sendAll({ t: 'th', id, o: pid, c: p.color, sx, sz, tx, tz, d: dur, k: o.k, h: o.h, ty: Math.round(o.ty), rx: o.rx, rz: o.rz, bx: Math.round(o.bx) });
 }
-function resolveRing(f, now) {
-  let best = -1, bd = 1e9;
-  SLOTS.forEach((sl, i) => {
-    const s = slotState[i]; if (s.type < 0 || s.won) return;
-    const d = Math.hypot(f.tx - sl.x, f.tz - sl.z);
-    if (d <= RR - TYPES[s.type].r && d < bd) { bd = d; best = i; }
-  });
-  let rx = f.tx, rz = f.tz, pts = 0;
-  if (best >= 0) {
-    const s = slotState[best]; s.won = true; s.removeAt = now + 1.2;
-    if (phase === 'playing') { pts = TYPES[s.type].pts; const p = players.get(f.o); if (p) p.score += pts; }
-  } else {
-    SLOTS.forEach((sl, i) => {
-      const s = slotState[i]; if (s.type < 0) return;
-      const r = TYPES[s.type].r, d = Math.hypot(rx - sl.x, rz - sl.z);
-      if (d < RR + r) {
-        const a = d > 0.5 ? Math.atan2(rz - sl.z, rx - sl.x) : Math.random() * 6.283;
-        rx = sl.x + Math.cos(a) * (RR + r + 2); rz = sl.z + Math.sin(a) * (RR + r + 2);
-      }
-    });
-  }
-  sendAll({ t: 'ld', id: f.id, h: best, pts, rx: Math.round(rx), rz: Math.round(rz) });
+function landRing(f, now) {
+  let pts = 0;
+  if (f.k === 1 || f.k === 2) {
+    const s = slotState[f.h];
+    if (s && s.claim === f.id) { s.claim = 0; s.won = true; s.removeAt = now + 1.2; if (phase === 'playing') pts = TYPES[s.type].pts; }
+  } else if (f.k === 3) { if (phase === 'playing') pts = BOSS.pts; }
+  else groundRings.push({ x: f.rx, z: f.rz, until: now + 1.8 });
+  const p = players.get(f.o); if (p) p.score += pts;
+  sendAll({ t: 'ld', id: f.id, pts });
 }
 let lastStep = 0, tick = 0;
 function startHostLoop() {
   if (hostRunning) return; hostRunning = true; lastStep = nowS();
-  fillSlots();
+  fillSlots(); bossExtend(lastStep);
   setInterval(hostStep, 1000 / 30);
 }
 function hostStep() {
   const now = nowS(); let dt = now - lastStep; lastStep = now; if (dt > 0.1) dt = 0.1;
+  bossExtend(now);
   if (phase === 'playing') { timeLeft -= dt; if (timeLeft <= 0) { timeLeft = 0; phase = 'over'; } }
-  for (let i = flying.length - 1; i >= 0; i--) { const f = flying[i]; if (now >= f.land) { flying.splice(i, 1); resolveRing(f, now); } }
+  for (let i = flying.length - 1; i >= 0; i--) { const f = flying[i]; if (now >= f.land) { flying.splice(i, 1); landRing(f, now); } }
+  groundRings = groundRings.filter(g => g.until > now);
   slotState.forEach((s, i) => {
-    if (s.type >= 0 && s.won && now >= s.removeAt) { s.type = -1; s.won = false; s.respawnAt = now + 1.5; }
-    else if (s.type < 0 && now >= s.respawnAt) s.type = pickType(SLOTS[i].row);
+    if (s.type >= 0 && s.won && now >= s.removeAt) { s.type = -1; s.won = false; s.claim = 0; s.respawnAt = now + 1.5; }
+    else if (s.type < 0 && now >= s.respawnAt) {
+      const sl = SLOTS[i], lim = RR + TUBE + 34;
+      const busy = groundRings.some(g => Math.hypot(g.x - sl.x, g.z - sl.z) < lim) || flying.some(f => Math.hypot(f.rx - sl.x, f.rz - sl.z) < lim);
+      if (busy) s.respawnAt = now + 0.4; else s.type = pickType(sl.row);
+    }
   });
   const arr = [...players.values()];
   const snap = {
-    t: 's', ph: phase, tl: Math.ceil(timeLeft),
+    t: 's', ph: phase, tl: Math.ceil(timeLeft), bx: Math.round(bossAt(now)),
     p: arr.map(p => [p.id, p.name, p.color, p.score, p.sx]),
     z: slotState.map(s => s.type < 0 ? -1 : s.type + (s.won ? 100 : 0))
   };
@@ -426,21 +484,26 @@ function applySnapshot(s) {
   state.phase = s.ph; state.time = s.tl;
   state.players = (s.p || []).map(([id, name, color, score, sx]) => ({ id, name, color, score, sx }));
   if (Array.isArray(s.z) && s.z.length === SLOTS.length) state.slots = s.z;
+  if (typeof s.bx === 'number') state.bossX = s.bx;
 }
 function onEvent(m) {
   const now = nowS();
   if (m.t === 'th') {
-    rings.set(m.id, { c: m.c, o: m.o, sx: m.sx, sz: m.sz, tx: m.tx, tz: m.tz, t0: now, d: m.d, res: false, h: -1, mesh: null });
+    rings.set(m.id, { c: m.c, o: m.o, sx: m.sx, sz: m.sz, tx: m.tx, tz: m.tz, t0: now, d: m.d, k: m.k | 0, h: m.h, ty: m.ty, rx: m.rx, rz: m.rz, px: m.rx, pz: m.rz, bx: m.bx, yaw: Math.random() * 6.283, mesh: null, doll: null });
     if (m.o === myId) sfx('throw');
   } else if (m.t === 'ld') {
     const r = rings.get(m.id); if (!r) return;
-    r.res = true; r.h = m.h; r.rx = m.rx; r.rz = m.rz; r.resT = now;
-    if (m.h >= 0) {
-      wonAnim[m.h] = { t: now, c: r.c };
-      const who = state.players.find(p => p.id === r.o);
-      addPopup(m.h, m.pts ? '+' + m.pts : '✓', who ? who.name : '', r.c);
-      sfx(r.o === myId ? 'hit' : 'other');
-    } else if (r.o === myId) sfx('miss');
+    const who = state.players.find(p => p.id === r.o), name = who ? who.name : '', mine = r.o === myId;
+    if (r.k === 3) {
+      bossHitT = now;
+      addPopupAt(bossDispX, BOSS.z, 270, [m.pts ? '哎哟! +' + m.pts : '哎哟!', name], r.c);
+      sfx(mine ? 'hit' : 'other');
+    } else if (r.k >= 1) {
+      wonAnim[r.h] = { t: now, c: r.c };
+      const sl = SLOTS[r.h];
+      addPopupAt(sl.x, sl.z, 120, [(m.pts ? '+' + m.pts + ' ' : '') + (r.k === 1 ? '套中!' : '挂住!'), name], r.c);
+      sfx(mine ? 'hit' : 'other');
+    } else if (mine) sfx('miss');
   }
 }
 
@@ -525,6 +588,8 @@ const CONE = new THREE.ConeGeometry(1, 1, 16);
 const CYL = new THREE.CylinderGeometry(1, 1, 1, 16);
 const RING_GEO = new THREE.TorusGeometry(RR, TUBE, 14, 48);
 const CIRCLE = new THREE.CircleGeometry(1, 28);
+const BOX = new THREE.BoxGeometry(1, 1, 1);
+const SMILE = new THREE.TorusGeometry(6, 1.4, 8, 20, Math.PI);
 const SHADOW_MAT = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.35, depthWrite: false });
 
 // --- ground
@@ -563,7 +628,7 @@ const signTex = canvasTex(1024, 220, (g, w, h) => {
   g.shadowColor = '#ffb000'; g.shadowBlur = 30; g.fillStyle = '#ffe066'; g.fillText('套圈圈  RING TOSS', w / 2, h / 2 + 6);
 });
 const sign = new THREE.Mesh(new THREE.PlaneGeometry(760, 163), new THREE.MeshBasicMaterial({ map: signTex }));
-sign.position.set(0, 250, WALL_Z + 2); scene.add(sign);
+sign.position.set(0, 330, WALL_Z + 2); scene.add(sign);
 const stripeTex = canvasTex(512, 128, (g, w, h) => {
   for (let i = 0; i < 8; i++) { g.fillStyle = i % 2 ? '#fff3e0' : '#d62828'; g.fillRect(i * 64, 0, 64, h); }
 }, [6, 1]);
@@ -616,7 +681,7 @@ function buildDoll(type) {
   if (type === 4 || gold) b.add(part(SPHERE, M(c.foot), 0, 0.85, 0.42, 0.6, 0.55, 0.5));
   for (const s of [-1, 1]) {
     b.add(part(SPHERE, M(c.foot), s * 0.45, 0.15, 0.35, 0.34, 0.2, 0.42));
-    b.add(part(SPHERE, M(c.arm), s * 0.9, 1.15, 0.1, 0.28, 0.42, 0.3, 0, 0, s * 0.45));
+    b.add(part(SPHERE, M(c.arm), s * 0.82, 1.15, 0.1, 0.24, 0.4, 0.28, 0, 0, s * 0.45));
   }
   b.add(part(SPHERE, M(c.head), 0, 2.25, 0, 0.9, 0.9, 0.86));
   for (const s of [-1, 1]) {
@@ -676,11 +741,11 @@ function textSprite(lines, color, height) {
   s.scale.set(height * w / c.height, height, 1); s.renderOrder = 10;
   return s;
 }
-function addPopup(h, txt, who, color) {
-  const sl = SLOTS[h];
-  const s = textSprite(who ? [txt, who] : [txt], color, who ? 70 : 50);
+function addPopupAt(gx, gz, y0, lines, color) {
+  lines = lines.filter(Boolean);
+  const s = textSprite(lines, color, lines.length > 1 ? 70 : 50);
   scene.add(s);
-  popups.push({ s, x: TX(sl.x), z: TZ(sl.z), y0: TYPES[0].r * 4 + 40, t: nowS() });
+  popups.push({ s, x: TX(gx), z: TZ(gz), y0, t: nowS() });
 }
 
 // --- rings
@@ -691,7 +756,71 @@ const hand = makeRing('#ffffff');
 hand.scale.setScalar(0.9); camera.add(hand); hand.visible = false;
 let handColor = '';
 
-// ================= camera / view =================
+// --- the boss (老板)
+function buildBoss() {
+  const root = new THREE.Group();
+  const skin = mat('#f1c27d'), white = mat('#fbfbf5'), dark = mat('#1d1d1d'), blue = mat('#1f4fa0');
+  const sh = new THREE.Mesh(CIRCLE, SHADOW_MAT); sh.rotation.x = -Math.PI / 2; sh.position.y = 1; sh.scale.setScalar(46); root.add(sh);
+  const body = new THREE.Group(); root.add(body);
+  const legs = [];
+  for (const s of [-1, 1]) {
+    const leg = new THREE.Group(); leg.position.set(s * 14, 52, 0); body.add(leg);
+    leg.add(part(CYL, skin, 0, -24, 0, 8.5, 48, 8.5));
+    leg.add(part(BOX, white, 0, -50, 5, 18, 4, 32));          // 藍白拖 slippers
+    leg.add(part(BOX, blue, 0, -46, 7, 19, 5, 9));
+    legs.push(leg);
+  }
+  body.add(part(CYL, blue, 0, 68, 0, 30, 32, 27));            // shorts
+  body.add(part(SPHERE, white, 0, 110, 0, 38, 50, 32));       // white singlet
+  body.add(part(SPHERE, white, 0, 100, 10, 30, 32, 26));      // big belly
+  const apronTex = canvasTex(256, 320, (g, w, h) => {
+    g.fillStyle = '#c8102e'; g.fillRect(0, 0, w, h);
+    g.strokeStyle = '#ffcc33'; g.lineWidth = 10; g.strokeRect(8, 8, w - 16, h - 16);
+    g.fillStyle = '#fff6e0'; g.font = '900 96px system-ui,"Microsoft JhengHei","PingFang TC",sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText('老', w / 2, h * 0.3); g.fillText('板', w / 2, h * 0.68);
+  });
+  const apron = new THREE.Mesh(new THREE.PlaneGeometry(46, 58), new THREE.MeshStandardMaterial({ map: apronTex, roughness: 0.8 }));
+  apron.position.set(0, 98, 37.5); body.add(apron);
+  body.add(part(CYL, skin, 0, 160, 0, 10, 14, 10));            // neck
+  for (const s of [-1, 1]) body.add(part(SPHERE, skin, s * 38, 134, 0, 11, 11, 11));
+  // head
+  body.add(part(SPHERE, skin, 0, 182, 0, 22, 23, 21));
+  for (const s of [-1, 1]) {
+    body.add(part(SPHERE, skin, s * 22.5, 182, 0, 5, 7, 4));
+    body.add(part(SPHERE, dark, s * 8, 185, 19.6, 3, 3.5, 2.5));
+    body.add(part(BOX, dark, s * 8, 192, 17.8, 9, 2.4, 2, 0, 0, s * -0.15));
+    body.add(part(SPHERE, mat('#ff8fab'), s * 13, 176, 16.5, 4.5, 3, 2));
+  }
+  body.add(part(SPHERE, dark, 0, 197, -5, 23.5, 14, 21));       // hair
+  body.add(part(SPHERE, mat('#e8a865'), 0, 179, 21, 4, 3.5, 3)); // nose
+  body.add(part(SMILE, dark, 0, 174, 19.5, 1, 1, 1, 0, 0, Math.PI));
+  // arms: right one waves, left one hangs (and flails when hit)
+  const armR = new THREE.Group(); armR.position.set(40, 134, 0); body.add(armR);
+  armR.add(part(CYL, skin, 0, 25, 0, 7, 50, 7)); armR.add(part(SPHERE, skin, 0, 52, 0, 9, 9, 9));
+  const armL = new THREE.Group(); armL.position.set(-40, 134, 0); body.add(armL);
+  armL.add(part(CYL, skin, 0, -24, 0, 7, 48, 7)); armL.add(part(SPHERE, skin, 0, -50, 0, 9, 9, 9));
+  const tag = textSprite(['老板 BOSS', '套中 +' + BOSS.pts], '#ffcc33', 46); tag.position.y = 262; body.add(tag);
+  scene.add(root);
+  return { root, body, legs, armR, armL };
+}
+const BOSSM = buildBoss();
+let bossDispX = W / 2, bossVel = 0, bossHitT = -9;
+function updateBoss(t, dt) {
+  const prev = bossDispX;
+  bossDispX += (state.bossX - bossDispX) * (1 - Math.exp(-dt * 10));
+  const v = dt > 0 ? (bossDispX - prev) / dt : 0;
+  bossVel += (v - bossVel) * Math.min(1, dt * 8);
+  const walk = clamp(Math.abs(bossVel) / 50, 0, 1), hk = t - bossHitT;
+  const jump = hk < 0.5 ? Math.sin(hk / 0.5 * Math.PI) * 35 : 0;
+  BOSSM.root.position.set(TX(bossDispX), 0, TZ(BOSS.z));
+  BOSSM.body.position.y = jump + Math.abs(Math.sin(t * 11)) * 3 * walk;
+  BOSSM.body.rotation.y = clamp(bossVel / 200, -1, 1) * 0.6;
+  BOSSM.legs[0].rotation.x = Math.sin(t * 11) * 0.5 * walk;
+  BOSSM.legs[1].rotation.x = -Math.sin(t * 11) * 0.5 * walk;
+  BOSSM.armR.rotation.z = -(0.9 + 0.2 * Math.sin(t * 6));
+  BOSSM.armL.rotation.z = -0.25 - (hk < 0.7 ? 1.3 * Math.sin(hk / 0.7 * Math.PI) : 0);
+}
+
 const camPos = new THREE.Vector3(0, CAM_H, TZ(ZN - CAM_BACK));
 const camLook = new THREE.Vector3(0, 0, TZ(LOOK_Z));
 function camTargets(sx) {
@@ -785,35 +914,59 @@ function updateDolls(t) {
   });
 }
 function updateRings(t) {
+  const onBoss = [];
+  for (const r of rings.values()) if (r.k === 3 && t >= r.t0 + r.d) onBoss.push(r);
+  onBoss.sort((a, b) => (a.t0 + a.d) - (b.t0 + b.d));
   for (const [id, r] of rings) {
     if (!r.mesh) { r.mesh = makeRing(r.c); scene.add(r.mesh); }
-    const m = r.mesh, landT = r.t0 + r.d, settle = Math.max(landT, r.resT || 0);
+    const m = r.mesh, landT = r.t0 + r.d;
+    const kill = () => { scene.remove(m); rings.delete(id); };
     if (t < landT) {
-      const k = clamp((t - r.t0) / r.d, 0, 1);
-      const x = r.sx + (r.tx - r.sx) * k, z = r.sz + (r.tz - r.sz) * k;
+      // flight: horizontal eases out so the ring drops almost straight down at the end
+      const k = clamp((t - r.t0) / r.d, 0, 1), hk = 1 - (1 - k) * (1 - k);
+      const tx = r.k === 3 ? r.tx + (bossDispX - r.bx) : r.tx;
+      const x = r.sx + (tx - r.sx) * hk, z = r.sz + (r.tz - r.sz) * hk;
       const dist = Math.hypot(r.tx - r.sx, r.tz - r.sz);
-      const y = HAND_H * (1 - k) + 4 * (60 + dist * 0.28) * k * (1 - k) + TUBE;
+      const y = HAND_H * (1 - k) + r.ty * k + 4 * (60 + dist * 0.28) * k * (1 - k);
       m.position.set(TX(x), y, TZ(z));
       m.rotation.set(-Math.PI / 2 + 0.35 * Math.sin(k * 7) * (1 - k), k * 14, 0);
       continue;
     }
-    if (!r.res) {
-      m.position.set(TX(r.tx), TUBE, TZ(r.tz)); m.rotation.set(-Math.PI / 2, 0, 0);
-      if (t > landT + 5) { scene.remove(m); rings.delete(id); }
-      continue;
-    }
-    const age = t - settle;
-    if (r.h >= 0) {
-      m.position.set(TX(r.rx), TUBE + 2 * Math.abs(Math.sin(age * 20)) * Math.max(0, 1 - age * 3), TZ(r.rz));
-      m.rotation.set(-Math.PI / 2, 0, 0);
-      if (age > 1.4 || state.slots[r.h] < 0) { scene.remove(m); rings.delete(id); }
+    const age = t - landT, p = clamp(age / 0.3, 0, 1), hk = Math.sqrt(p), vk = p * p;
+    if (r.k === 3) {
+      // caught around the boss's neck, rides along with him
+      const idx = Math.min(4, onBoss.indexOf(r));
+      const cx = r.tx + (bossDispX - r.bx);
+      const restY = BOSS.ringY + idx * 9 + BOSSM.body.position.y;
+      m.position.set(TX(cx + (bossDispX - cx) * hk), r.ty + (restY - r.ty) * vk, TZ(r.tz + (BOSS.z - r.tz) * hk));
+      m.rotation.set(-Math.PI / 2, r.yaw, 0);
+      m.scale.setScalar(age > 2.8 ? Math.max(0.01, 1 - (age - 2.8) / 0.4) : 1);
+      if (age > 3.2) kill();
+    } else if (r.k === 1 || r.k === 2) {
+      // ringer (drops to the floor) or hooked on head / ears: centre on the doll, never through it
+      const dObj = dollObjs[r.h];
+      if (!r.doll) r.doll = dObj.obj;
+      if (!r.doll || dObj.obj !== r.doll || age > 4) { kill(); continue; }
+      const sl = SLOTS[r.h], body = r.doll.userData.body;
+      const restY = r.k === 1 ? TUBE : HANGF[dObj.type] * TYPES[dObj.type].r + body.position.y;
+      m.position.set(TX(r.tx + (sl.x - r.tx) * hk), r.ty + (restY - r.ty) * vk, TZ(r.tz + (sl.z - r.tz) * hk));
+      m.rotation.set(-Math.PI / 2 + (r.k === 2 ? 0.3 * p : 0), r.yaw + (r.k === 2 ? body.rotation.y : 0), 0);
     } else {
-      const k = clamp(age / 0.18, 0, 1);
-      const x = r.tx + (r.rx - r.tx) * k, z = r.tz + (r.rz - r.tz) * k;
-      m.position.set(TX(x), TUBE + 10 * Math.sin(k * Math.PI), TZ(z));
-      m.rotation.set(-Math.PI / 2 + 0.3 * Math.sin(k * Math.PI), 0, 0);
+      const touched = r.ty > TUBE + 1;
+      let x, z, y = TUBE, tilt = 0;
+      if (touched && p < 1) {
+        // bounced off the top of a doll / the boss, out to a clear spot
+        x = r.tx + (r.rx - r.tx) * hk; z = r.tz + (r.rz - r.tz) * hk;
+        y = r.ty + (TUBE - r.ty) * vk + 20 * Math.sin(p * Math.PI); tilt = 0.5 * Math.sin(p * Math.PI);
+      } else {
+        const dx = r.px - bossDispX;
+        if (Math.abs(r.pz - BOSS.z) < BOSS.touch && Math.abs(dx) < BOSS.touch) r.px = bossDispX + (dx >= 0 ? 1 : -1) * BOSS.touch;
+        x = r.px; z = r.pz;
+      }
+      m.position.set(TX(x), y, TZ(z));
+      m.rotation.set(-Math.PI / 2 + tilt, r.yaw, 0);
       if (age > 1.1) m.scale.setScalar(Math.max(0.01, 1 - (age - 1.1) / 0.5));
-      if (age > 1.6) { scene.remove(m); rings.delete(id); }
+      if (age > 1.6) kill();
     }
   }
 }
@@ -821,7 +974,7 @@ function updatePopups(t) {
   for (let i = popups.length - 1; i >= 0; i--) {
     const p = popups[i], age = t - p.t;
     if (age > 1.5) { scene.remove(p.s); p.s.material.map.dispose(); p.s.material.dispose(); popups.splice(i, 1); continue; }
-    p.s.position.set(p.x, 110 + age * 80, p.z);
+    p.s.position.set(p.x, p.y0 + age * 80, p.z);
     p.s.material.opacity = clamp(1.5 - age, 0, 1);
   }
   for (const k of Object.keys(wonAnim)) if (t - wonAnim[k].t > 2.5) delete wonAnim[k];
@@ -860,6 +1013,7 @@ function frame() {
   for (const l of lanterns) { l.body.material.emissiveIntensity = 0.65 + 0.25 * Math.sin(t * 2 + l.ph); l.g.rotation.z = Math.sin(t * 1.2 + l.ph) * 0.05; }
   updateCamera(t, dt);
   updateDolls(t);
+  updateBoss(t, dt);
   updateRings(t);
   updatePopups(t);
   updateHand(t, dt);
